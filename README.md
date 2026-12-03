@@ -1,8 +1,14 @@
+<div align="center">
+
+<img src="docs/img/icon.png" alt="Lime Image 图标" width="128" />
+
 # Lime Image
 
 一个看图软件，打开快，翻页快，放大缩小跟手。
 
 支持 Windows / macOS / Linux。
+
+</div>
 
 ![主界面](docs/img/main.png)
 <!-- 截图占位：主界面，无标题栏、纯图片的样子 -->
