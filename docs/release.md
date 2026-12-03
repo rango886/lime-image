@@ -36,14 +36,13 @@ git push origin v1.0.0
 ```
 lime-image-1.0.0-windows-x64/
   lime-image.exe
+  lime_thumb.dll               ← 资源管理器缩略图扩展 (PSD/PSB/TGA/EXR/HDR/JXL)
   flutter_windows.dll
   data/ ...
   setup.bat                    ← 与 exe 同级（纯 ASCII，只转调 assoc\setup.ps1）
   assoc/
     setup.ps1                  ← 菜单本体（UTF-8 BOM）
     register-limeimage.ps1
-    set-default-limeimage.ps1
-    SFTA.ps1
 ```
 
 这个层级不能动。`packaging/windows/setup.bat` 里写死了：

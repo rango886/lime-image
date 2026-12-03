@@ -1,17 +1,21 @@
 ﻿<#
-  lime-image 绿色版：注册 ProgID / 打开方式 / 可设为默认（当前用户，免管理员）
-  同时注册右键菜单“批量转换图片”：图片文件、文件夹、文件夹空白处。
+  lime-image 绿色版：注册 ProgID / 打开方式 / 默认应用候选（当前用户，免管理员）
+  同时注册右键菜单“批量转换图片”，以及资源管理器缩略图插件（lime_thumb.dll）。
   用法:
       powershell -ExecutionPolicy Bypass -File .\register-limeimage.ps1
       powershell -ExecutionPolicy Bypass -File .\register-limeimage.ps1 -NoContextMenu     # 不加右键菜单
       powershell -ExecutionPolicy Bypass -File .\register-limeimage.ps1 -ContextMenuOnly   # 只加右键菜单
       powershell -ExecutionPolicy Bypass -File .\register-limeimage.ps1 -RemoveContextMenu # 只删右键菜单
-      powershell -ExecutionPolicy Bypass -File .\register-limeimage.ps1 -Unregister        # 全部撤销（含右键菜单）
+      powershell -ExecutionPolicy Bypass -File .\register-limeimage.ps1 -NoThumb           # 不注册缩略图插件
+      powershell -ExecutionPolicy Bypass -File .\register-limeimage.ps1 -ThumbOnly         # 只注册缩略图插件
+      powershell -ExecutionPolicy Bypass -File .\register-limeimage.ps1 -RemoveThumb       # 只移除缩略图插件
+      powershell -ExecutionPolicy Bypass -File .\register-limeimage.ps1 -Unregister        # 全部撤销（含右键菜单与缩略图）
   Windows 11 上经典右键菜单在“显示更多选项”（Shift+F10）里。
 #>
 [CmdletBinding()]
 param(
     [string]$ExePath,
+    [string]$ThumbDllPath,
     [string]$AppName = 'Lime Image',
     [string[]]$Extensions = @(
         '.png','.jpg','.jpeg','.jpe','.jfif','.bmp','.dib','.gif','.apng','.webp','.avif','.avifs',
@@ -26,6 +30,9 @@ param(
     [switch]$NoContextMenu,
     [switch]$ContextMenuOnly,
     [switch]$RemoveContextMenu,
+    [switch]$NoThumb,
+    [switch]$ThumbOnly,
+    [switch]$RemoveThumb,
     [string]$MenuText
 )
 
@@ -38,21 +45,79 @@ if (-not $ExePath) {
         if (Test-Path $c) { $ExePath = $c; break }
     }
 }
-$removing = $Unregister -or $RemoveContextMenu
+$removing = $Unregister -or $RemoveContextMenu -or $RemoveThumb
+$needExe  = -not ($removing -or $ThumbOnly)
 if ($ExePath) {
     $ExePath = (Resolve-Path $ExePath).Path
-} elseif (-not $removing) {
-    # 注销不需要 exe 存在（可能已经先删了程序目录）
+} elseif ($needExe) {
+    # 注销或只操作缩略图时不需要 exe 存在
     throw "找不到 lime-image.exe，请用 -ExePath 指定"
 }
+
+if (-not $ThumbDllPath) {
+    $thumbCandidates = @()
+    if ($ExePath) {
+        $thumbCandidates += (Join-Path (Split-Path $ExePath -Parent) 'lime_thumb.dll')
+    }
+    $thumbCandidates += (Join-Path $here 'lime_thumb.dll')
+    $thumbCandidates += (Join-Path (Split-Path $here -Parent) 'lime_thumb.dll')
+    foreach ($c in $thumbCandidates) {
+        if (Test-Path $c) { $ThumbDllPath = $c; break }
+    }
+}
+if ($ThumbDllPath) {
+    $ThumbDllPath = (Resolve-Path $ThumbDllPath).Path
+} elseif ($ThumbOnly) {
+    throw "找不到 lime_thumb.dll，请用 -ThumbDllPath 指定"
+}
+
 $exeName   = if ($ExePath) { Split-Path $ExePath -Leaf } else { 'lime-image.exe' }
-$classes   = 'HKCU:\Software\Classes'
+$classes   = 'Software\Classes'
 $appKey    = "$classes\Applications\$exeName"
-$capKey    = 'HKCU:\Software\LimeImage\Capabilities'
+$capKey    = 'Software\LimeImage\Capabilities'
 $progIdOf  = { param($e) 'LimeImage.Assoc.' + $e.TrimStart('.').ToUpper() }   # .png -> LimeImage.Assoc.PNG
 
-function New-Key($p) { if (-not (Test-Path $p)) { New-Item $p -Force | Out-Null } }
-function Set-Val($p, $n, $v) { New-Key $p; New-ItemProperty -Path $p -Name $n -Value $v -PropertyType String -Force | Out-Null }
+# 资源管理器缩略图插件配置（须与 windows/thumb/thumb_provider.cpp 保持一致）
+$thumbClsid    = '{B7D9E2C4-6A31-4F8B-9C4D-2E8A1F5B7C90}'
+$thumbCategory = '{E357FCCD-A995-4576-B01F-234630154E96}'
+$thumbExts     = @('.psd', '.psb', '.tga', '.icb', '.vda', '.vst', '.exr', '.hdr', '.jxl')
+
+# --- .NET 原生注册表辅助（比 PowerShell Provider Cmdlet 快 10~30 倍）---------
+$hkcu = [Microsoft.Win32.Registry]::CurrentUser
+$strKind = [Microsoft.Win32.RegistryValueKind]::String
+
+function Set-RegVal([string]$subKey, [string]$name, [string]$value) {
+    $k = $hkcu.CreateSubKey($subKey, $true)
+    try { $k.SetValue($name, $value, $strKind) } finally { $k.Dispose() }
+}
+
+function Del-RegTree([string]$subKey) {
+    $hkcu.DeleteSubKeyTree($subKey, $false)
+}
+
+function Del-RegVal([string]$subKey, [string]$name) {
+    $k = $hkcu.OpenSubKey($subKey, $true)
+    if ($k) {
+        try { $k.DeleteValue($name, $false) } finally { $k.Dispose() }
+    }
+}
+
+function Notify-ShellChanged {
+    try {
+        if (-not ('LimeShellNotify' -as [type])) {
+            Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+public static class LimeShellNotify {
+    [DllImport("shell32.dll")]
+    public static extern void SHChangeNotify(int wEventId, uint uFlags, IntPtr dwItem1, IntPtr dwItem2);
+}
+'@
+        }
+        # SHCNE_ASSOCCHANGED = 0x08000000
+        [LimeShellNotify]::SHChangeNotify(0x08000000, 0, [IntPtr]::Zero, [IntPtr]::Zero)
+    } catch {}
+}
 
 # --- 右键菜单：批量转换 -------------------------------------------------------
 $verb = 'LimeImage.Batch'
@@ -60,17 +125,16 @@ $verb = 'LimeImage.Batch'
 $batchExts = $Extensions | Where-Object { $_ -ne '.cbz' }
 
 function Remove-ContextMenu {
-    # 按注册表实际内容清理，扩展名列表改过也能删干净
-    $sfa = "$classes\SystemFileAssociations"
-    if (Test-Path $sfa) {
-        Get-ChildItem $sfa -ErrorAction SilentlyContinue | ForEach-Object {
-            $k = "$sfa\$($_.PSChildName)\shell\$verb"
-            if (Test-Path -LiteralPath $k) { Remove-Item -LiteralPath $k -Recurse -Force }
-        }
+    $sfaKey = $hkcu.OpenSubKey("$classes\SystemFileAssociations", $false)
+    if ($sfaKey) {
+        try {
+            foreach ($sub in $sfaKey.GetSubKeyNames()) {
+                Del-RegTree "$classes\SystemFileAssociations\$sub\shell\$verb"
+            }
+        } finally { $sfaKey.Dispose() }
     }
-    foreach ($k in "$classes\Directory\shell\$verb", "$classes\Directory\Background\shell\$verb") {
-        Remove-Item -LiteralPath $k -Recurse -Force -ErrorAction SilentlyContinue
-    }
+    Del-RegTree "$classes\Directory\shell\$verb"
+    Del-RegTree "$classes\Directory\Background\shell\$verb"
 }
 
 function Add-ContextMenu {
@@ -92,14 +156,15 @@ function Add-ContextMenu {
             default    { 'Batch convert images' ; break }
         }
     }
-    function Set-Verb($key, $arg, [switch]$Multi) {
-        Set-Val $key 'MUIVerb' $MenuText
-        # 不显示图标；清掉旧版本写入的 Icon 值
-        Remove-ItemProperty -LiteralPath $key -Name 'Icon' -ErrorAction SilentlyContinue
-        # 默认（Document）超过 15 个选中项菜单会消失；Player 不限数量。
-        # Explorer 仍按文件各起一个进程，由 exe 的单实例端口合并到同一窗口。
-        if ($Multi) { Set-Val $key 'MultiSelectModel' 'Player' }
-        Set-Val "$key\command" '(default)' "`"$ExePath`" --batch `"$arg`""
+    function Set-Verb([string]$key, [string]$arg, [switch]$Multi) {
+        $k = $hkcu.CreateSubKey($key, $true)
+        try {
+            $k.SetValue('MUIVerb', $MenuText, $strKind)
+            $k.DeleteValue('Icon', $false)
+            # 默认（Document）超过 15 个选中项菜单会消失；Player 不限数量
+            if ($Multi) { $k.SetValue('MultiSelectModel', 'Player', $strKind) }
+        } finally { $k.Dispose() }
+        Set-RegVal "$key\command" '' "`"$ExePath`" --batch `"$arg`""
     }
     foreach ($e in $batchExts) {
         Set-Verb "$classes\SystemFileAssociations\$e\shell\$verb" '%1' -Multi
@@ -110,16 +175,53 @@ function Add-ContextMenu {
     Write-Host "右键菜单已添加：$MenuText（图片 $($batchExts.Count) 种 + 文件夹 + 文件夹空白处）"
 }
 
+# --- 资源管理器缩略图插件 -----------------------------------------------------
+function Remove-ThumbnailProvider {
+    foreach ($e in $thumbExts) {
+        $sub = "$classes\$e\ShellEx\$thumbCategory"
+        $k = $hkcu.OpenSubKey($sub, $false)
+        if ($k) {
+            $cur = $k.GetValue('', $null)
+            $k.Dispose()
+            if (-not $cur -or $cur -ieq $thumbClsid) {
+                Del-RegTree $sub
+            }
+        }
+    }
+    Del-RegTree "$classes\CLSID\$thumbClsid"
+}
+
+function Add-ThumbnailProvider {
+    if (-not $ThumbDllPath -or -not (Test-Path -LiteralPath $ThumbDllPath)) {
+        Write-Warning '未找到 lime_thumb.dll，跳过资源管理器缩略图注册。'
+        return
+    }
+    $clsidKey = "$classes\CLSID\$thumbClsid"
+    Set-RegVal $clsidKey '' 'Lime Image Thumbnail Provider'
+    $inproc = $hkcu.CreateSubKey("$clsidKey\InprocServer32", $true)
+    try {
+        $inproc.SetValue('', $ThumbDllPath, $strKind)
+        $inproc.SetValue('ThreadingModel', 'Apartment', $strKind)
+    } finally { $inproc.Dispose() }
+    foreach ($e in $thumbExts) {
+        Set-RegVal "$classes\$e\ShellEx\$thumbCategory" '' $thumbClsid
+    }
+    Write-Host "缩略图插件已注册：$ThumbDllPath（$($thumbExts -join ', ')）"
+}
+
 if ($Unregister) {
     Remove-ContextMenu
+    Remove-ThumbnailProvider
     foreach ($e in $Extensions) {
-        Remove-Item "$classes\$(& $progIdOf $e)" -Recurse -Force -ErrorAction SilentlyContinue
-        Remove-ItemProperty "$classes\$e\OpenWithProgids" -Name (& $progIdOf $e) -ErrorAction SilentlyContinue
+        $progId = & $progIdOf $e
+        Del-RegTree "$classes\$progId"
+        Del-RegVal "$classes\$e\OpenWithProgids" $progId
     }
-    Remove-Item $appKey -Recurse -Force -ErrorAction SilentlyContinue
-    Remove-Item 'HKCU:\Software\LimeImage' -Recurse -Force -ErrorAction SilentlyContinue
-    Remove-ItemProperty 'HKCU:\Software\RegisteredApplications' -Name $AppName -ErrorAction SilentlyContinue
-    Write-Host '已注销 lime-image 关联和右键菜单。' -ForegroundColor Yellow
+    Del-RegTree $appKey
+    Del-RegTree 'Software\LimeImage'
+    Del-RegVal 'Software\RegisteredApplications' $AppName
+    Notify-ShellChanged
+    Write-Host '已注销 lime-image 关联、右键菜单和缩略图插件。' -ForegroundColor Yellow
     return
 }
 
@@ -135,33 +237,65 @@ if ($ContextMenuOnly) {
     return
 }
 
-# --- 1) Applications\lime-image.exe : 出现在“打开方式”列表 -------------------
-Set-Val $appKey 'FriendlyAppName' $AppName
-Set-Val "$appKey\shell\open\command" '(default)' "`"$ExePath`" `"%1`""
-New-Key "$appKey\SupportedTypes"
-foreach ($e in $Extensions) { Set-Val "$appKey\SupportedTypes" $e '' }
-
-# --- 2) 每个扩展名一个 ProgID（默认程序必须靠它）------------------------------
-foreach ($e in $Extensions) {
-    $progId = & $progIdOf $e
-    Set-Val "$classes\$progId" '(default)' "$AppName $($e.TrimStart('.').ToUpper()) File"
-    Set-Val "$classes\$progId" 'FriendlyTypeName' "$AppName $($e.TrimStart('.').ToUpper()) File"
-    Set-Val "$classes\$progId\DefaultIcon" '(default)' "`"$ExePath`",0"
-    Set-Val "$classes\$progId\shell\open\command" '(default)' "`"$ExePath`" `"%1`""
-    # 出现在该扩展名的“打开方式”候选中
-    Set-Val "$classes\$e\OpenWithProgids" $progId ''
+if ($RemoveThumb) {
+    Remove-ThumbnailProvider
+    Notify-ShellChanged
+    Write-Host '已移除资源管理器缩略图插件。' -ForegroundColor Yellow
+    return
 }
 
-# --- 3) Capabilities：让“设置 → 默认应用”能按 App 一次性设置 -----------------
-Set-Val $capKey 'ApplicationName'        $AppName
-Set-Val $capKey 'ApplicationDescription' '轻量看图工具（绿色版）'
-Set-Val $capKey 'ApplicationIcon'        "`"$ExePath`",0"
-foreach ($e in $Extensions) { Set-Val "$capKey\FileAssociations" $e (& $progIdOf $e) }
-Set-Val 'HKCU:\Software\RegisteredApplications' $AppName 'Software\LimeImage\Capabilities'
+if ($ThumbOnly) {
+    Add-ThumbnailProvider
+    Notify-ShellChanged
+    return
+}
+
+# --- 1) Applications\lime-image.exe : 出现在“打开方式”列表 -------------------
+Set-RegVal $appKey 'FriendlyAppName' $AppName
+Set-RegVal "$appKey\shell\open\command" '' "`"$ExePath`" `"%1`""
+$stKey = $hkcu.CreateSubKey("$appKey\SupportedTypes", $true)
+try {
+    foreach ($e in $Extensions) { $stKey.SetValue($e, '', $strKind) }
+} finally { $stKey.Dispose() }
+
+# --- 2) 每个扩展名一个 ProgID（系统默认应用必需）------------------------------
+$iconVal = "`"$ExePath`",0"
+$cmdVal  = "`"$ExePath`" `"%1`""
+foreach ($e in $Extensions) {
+    $progId = & $progIdOf $e
+    $typeDesc = "$AppName $($e.TrimStart('.').ToUpper()) File"
+    $pk = $hkcu.CreateSubKey("$classes\$progId", $true)
+    try {
+        $pk.SetValue('', $typeDesc, $strKind)
+        $pk.SetValue('FriendlyTypeName', $typeDesc, $strKind)
+    } finally { $pk.Dispose() }
+    Set-RegVal "$classes\$progId\DefaultIcon" '' $iconVal
+    Set-RegVal "$classes\$progId\shell\open\command" '' $cmdVal
+    Set-RegVal "$classes\$e\OpenWithProgids" $progId ''
+}
+
+# --- 3) Capabilities：让“设置 → 默认应用”能按 App 一次性“设为默认值” ---------
+$ck = $hkcu.CreateSubKey($capKey, $true)
+try {
+    $ck.SetValue('ApplicationName', $AppName, $strKind)
+    $ck.SetValue('ApplicationDescription', '轻量看图工具（绿色版）', $strKind)
+    $ck.SetValue('ApplicationIcon', $iconVal, $strKind)
+} finally { $ck.Dispose() }
+$faKey = $hkcu.CreateSubKey("$capKey\FileAssociations", $true)
+try {
+    foreach ($e in $Extensions) { $faKey.SetValue($e, (& $progIdOf $e), $strKind) }
+} finally { $faKey.Dispose() }
+Set-RegVal 'Software\RegisteredApplications' $AppName $capKey
 
 # --- 4) 右键菜单 ---------------------------------------------------------------
 Remove-ContextMenu
 if (-not $NoContextMenu) { Add-ContextMenu }
+
+# --- 5) 资源管理器缩略图插件 (PSD/PSB/TGA/EXR/HDR/JXL) -------------------------
+if (-not $NoThumb) { Add-ThumbnailProvider }
+
+# 全程只在末尾广播一次关联变更通知
+Notify-ShellChanged
 
 Write-Host "注册完成：$ExePath" -ForegroundColor Green
 Write-Host "ProgID 示例: $(& $progIdOf '.png')，共 $($Extensions.Count) 个扩展名"
